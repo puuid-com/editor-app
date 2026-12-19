@@ -4,61 +4,79 @@
 mod print;
 #[cfg(feature = "probe")]
 mod probe;
+mod update;
 
 use std::{
     path::{Path, PathBuf},
+    sync::Mutex,
     thread,
     time::Duration,
 };
 
 use tauri::{
     AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
-    menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu},
     webview::{DownloadEvent, NewWindowResponse},
 };
 use tauri_plugin_opener::OpenerExt;
 
+#[cfg(target_os = "macos")]
 const QUIT: &str = "quit";
+#[cfg(target_os = "macos")]
+const UPDATE: &str = "update";
 
-/// Saves edits the editor hasn't written yet, then calls `quit`. Edits save
+type Then = Box<dyn FnOnce(&AppHandle) + Send>;
+
+/// What to do once the editor's edits are stored.
+#[derive(Default)]
+struct AfterSave(Mutex<Option<Then>>);
+
+/// Saves edits the editor hasn't written yet, then calls `saved`. Edits save
 /// after a pause in typing, or on `pagehide`, which a closing app never sends.
 /// The read waits behind that write, so it ends once the edits are stored.
-const SAVE_THEN_QUIT: &str = r#"
+const SAVE: &str = r#"
 (() => {
-  const quit = () => window.__TAURI_INTERNALS__.invoke('quit')
+  const saved = () => window.__TAURI_INTERNALS__.invoke('saved')
   window.dispatchEvent(new Event('pagehide'))
   const opening = indexedDB.open('xml-editor')
-  opening.onerror = quit
+  opening.onerror = saved
   opening.onsuccess = () => {
     try {
       const read = opening.result.transaction('files', 'readonly')
       read.objectStore('files').count()
-      read.oncomplete = read.onabort = quit
+      read.oncomplete = read.onabort = saved
     } catch {
-      quit()
+      saved()
     }
   }
 })()
 "#;
 
 #[tauri::command]
-fn quit(app: AppHandle) {
-    app.exit(0);
+fn saved(app: AppHandle) {
+    let then = app.state::<AfterSave>().0.lock().unwrap().take();
+    if let Some(then) = then {
+        then(&app);
+    }
+}
+
+fn save_then(app: &AppHandle, then: impl FnOnce(&AppHandle) + Send + 'static) {
+    *app.state::<AfterSave>().0.lock().unwrap() = Some(Box::new(then));
+    let asked = app
+        .get_webview_window("main")
+        .is_some_and(|window| window.eval(SAVE).is_ok());
+    let app = app.clone();
+    if !asked {
+        return saved(app);
+    }
+    // A page that stopped answering must not keep the app open.
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(3));
+        saved(app);
+    });
 }
 
 fn save_then_quit(app: &AppHandle) {
-    let asked = app
-        .get_webview_window("main")
-        .is_some_and(|window| window.eval(SAVE_THEN_QUIT).is_ok());
-    if !asked {
-        return app.exit(0);
-    }
-    // A page that stopped answering must not keep the app open.
-    let app = app.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(3));
-        app.exit(0);
-    });
+    save_then(app, |app| app.exit(0));
 }
 
 /// Links to other sites open in the browser, never inside the app.
@@ -94,8 +112,12 @@ fn unused_path(folder: &Path, name: &Path) -> PathBuf {
 
 /// The usual macOS menu without "Close Window": ⌘W would quit the whole app
 /// for someone who means to close a tab. The Edit menu makes copy and paste
-/// work, and ⌘Q goes through `save_then_quit`.
-fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+/// work, and ⌘Q goes through `save_then_quit`. Windows needs no menu bar for
+/// any of this.
+#[cfg(target_os = "macos")]
+fn menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
+
     let about = AboutMetadata {
         version: Some(app.package_info().version.to_string()),
         ..Default::default()
@@ -109,6 +131,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 true,
                 &[
                     &PredefinedMenuItem::about(app, None, Some(about))?,
+                    &MenuItem::with_id(app, UPDATE, "Check for Updates…", true, None::<&str>)?,
                     &PredefinedMenuItem::separator(app)?,
                     &PredefinedMenuItem::services(app, None)?,
                     &PredefinedMenuItem::separator(app)?,
@@ -191,16 +214,19 @@ fn open_window(app: &AppHandle) -> tauri::Result<()> {
         });
     #[cfg(feature = "probe")]
     let builder = probe::attach(builder);
-    let window = builder.build()?;
+    let _window = builder.build()?;
     #[cfg(target_os = "macos")]
-    window.with_webview(|webview| {
+    _window.with_webview(|webview| {
         print::enable(unsafe { &*webview.inner().cast::<objc2_web_kit::WKWebView>() });
     })?;
     Ok(())
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .manage(AfterSave::default())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             // Links go through `open_in_browser`; the page itself may not open any.
             tauri_plugin_opener::Builder::new()
@@ -208,7 +234,7 @@ fn main() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
-            quit,
+            saved,
             #[cfg(feature = "probe")]
             probe::probe_report,
             #[cfg(feature = "probe")]
@@ -216,19 +242,26 @@ fn main() {
             #[cfg(feature = "probe")]
             probe::probe_quit
         ])
-        .menu(menu)
-        .on_menu_event(|app, event| {
-            if event.id() == QUIT {
-                save_then_quit(app);
-            }
-        })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 save_then_quit(window.app_handle());
             }
         })
-        .setup(|app| Ok(open_window(app.handle())?))
+        .setup(|app| {
+            open_window(app.handle())?;
+            update::check(app.handle(), false);
+            Ok(())
+        });
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            QUIT => save_then_quit(app),
+            UPDATE => update::check(app, true),
+            _ => {}
+        });
+    builder
         .run(tauri::generate_context!())
         .expect("the app could not start");
 }

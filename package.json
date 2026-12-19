@@ -1,13 +1,14 @@
 {
   "name": "editor-app",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "packageManager": "bun@1.4.2",
   "scripts": {
     "ui": "bun scripts/build-ui.ts",
     "build": "tauri build --bundles app",
     "start": "bun run build && open src-tauri/target/release/bundle/macos/Editor.app",
+    "typecheck": "tsc --noEmit",
     "tauri": "tauri"
   },
   "devDependencies": {

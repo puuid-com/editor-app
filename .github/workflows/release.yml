@@ -1,0 +1,153 @@
+# Every push builds both apps. A push to main also publishes them: it needs a
+# new version in package.json and an entry for it in CHANGELOG.md.
+name: Release
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  # The pages are the same on both systems, and build-ui.ts doesn't run on
+  # Windows.
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: apps/editor-app
+      - uses: actions/checkout@v7
+        with:
+          repository: puuid-com/editor
+          path: repos/editor
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: apps/editor-app/package.json
+      - run: bun install --frozen-lockfile
+        working-directory: apps/editor-app
+      - if: github.ref == 'refs/heads/main'
+        run: bun scripts/check-release.ts
+        working-directory: apps/editor-app
+      - run: bun run typecheck
+        working-directory: apps/editor-app
+      - run: cargo fmt --check
+        working-directory: apps/editor-app/src-tauri
+      - run: bun install --frozen-lockfile
+        working-directory: repos/editor
+      - run: bun run ui
+        working-directory: apps/editor-app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ui
+          path: apps/editor-app/ui
+          if-no-files-found: error
+
+  app:
+    needs: ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            args: --target universal-apple-darwin --bundles app,dmg
+          - os: windows-latest
+            args: --bundles nsis
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: -D warnings
+      HAS_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          cache-on-failure: true
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        with:
+          name: ui
+          path: ui
+
+      # Signs and notarizes once the README's Apple secrets exist. Until then
+      # tauri.conf.json's "-" signs without an identity.
+      - name: Build the signed macOS app
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERTIFICATE == 'true'
+        env:
+          APPLE_SIGNING_IDENTITY: Developer ID Application
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: bun run tauri build --config src-tauri/release.conf.json ${{ matrix.args }}
+      - name: Build the app
+        if: runner.os != 'macOS' || env.HAS_APPLE_CERTIFICATE != 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: bun run tauri build --config src-tauri/release.conf.json ${{ matrix.args }}
+
+      - name: Collect the downloads
+        run: |
+          mkdir dist
+          version=$(bun -p "require('./package.json').version")
+          if [ "$RUNNER_OS" = macOS ]; then
+            bundle=src-tauri/target/universal-apple-darwin/release/bundle
+            cp "$bundle"/dmg/*.dmg dist/
+            cp "$bundle/macos/Editor.app.tar.gz" "dist/Editor_${version}_universal.app.tar.gz"
+            cp "$bundle/macos/Editor.app.tar.gz.sig" "dist/Editor_${version}_universal.app.tar.gz.sig"
+          else
+            cp src-tauri/target/release/bundle/nsis/*"_${version}_"*-setup.exe{,.sig} dist/
+          fi
+          ls -l dist
+      - if: runner.os == 'macOS'
+        run: |
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/Editor.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          lipo -archs "$app/Contents/MacOS/editor-app"
+      - if: runner.os == 'Windows'
+        run: bun scripts/smoke-windows.ts dist/*-setup.exe windows.png
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-screenshot
+          path: windows.png
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ runner.os }}
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: app
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - run: bun scripts/publish.ts "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
