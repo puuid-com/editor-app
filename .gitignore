@@ -1,0 +1,8 @@
+node_modules/
+.DS_Store
+
+# The editor's built pages, made by scripts/build-ui.ts
+ui/
+
+src-tauri/target/
+src-tauri/gen/
