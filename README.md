@@ -1,6 +1,6 @@
 # Editor app
 
-[Editor](https://editor.puuid.com) as a macOS and Windows app, made with [Tauri](https://tauri.app). A prototype: it starts without a network connection and keeps files in the app. On macOS it can't open or save files and folders on disk yet.
+[Editor](https://editor.puuid.com) as a macOS and Windows app, made with [Tauri](https://tauri.app). A prototype: it starts without a network connection and keeps files in a workspace folder on disk, `Editor` in the home folder unless you pick another.
 
 ## Download
 
@@ -11,7 +11,7 @@ The downloads aren't signed yet, so the first time:
 - **macOS:** drag Editor to Applications and open it, then choose **Open Anyway** in System Settings → Privacy & Security.
 - **Windows:** choose **More info**, then **Run anyway**.
 
-The interface is the editor site itself, built from its own repo. Nothing is copied here by hand, and the site needs no changes.
+The interface is the editor site itself, built from its own repo. Nothing is copied here by hand. What the site does differently in the app goes through `window.editorDesktop`, described in its `src/lib/desktop.ts`.
 
 ## Build
 
@@ -42,13 +42,14 @@ Bump `version` in `package.json`, describe it in `CHANGELOG.md` and push to `mai
 - `src-tauri/src/main.rs` opens the window. Links go to the browser, downloads to the Downloads folder, and quitting first saves edits the editor hasn't stored yet.
 - `src-tauri/src/update.rs` offers new versions, and saves edits before it installs one.
 - `src-tauri/src/page.js` runs before the editor and covers what it expects from a website in Chromium: its web address, and how notes are laid out for printing.
+- `src-tauri/src/disk.js` gives the page the File System Access API that Chromium browsers have, on both systems, so the editor opens and saves files with the code it uses on the web. `src-tauri/src/disk.rs` does the reading and writing. It only reaches files and folders picked in a dialog and the default workspace, listed in `granted.json` in the app's configuration folder.
 - `src-tauri/src/print.rs` makes **Download PDF…** open the print dialog on macOS. It uses private WebKit API, which the Mac App Store doesn't accept.
 
-Files live in the app's own storage, apart from the website's. Move them with **Back up workspace** there and **Restore from backup…** here.
+Settings, open tabs and files not saved to disk yet live in the app's own storage, apart from the website's. Move them with **Back up workspace** there and **Restore from backup…** here. Files dropped on a Mac window open as copies, since WebKit doesn't say where they came from.
 
 ## Test in the real webview (macOS)
 
-Builds with the `probe` feature run a script in the page and print what it reports with `probe_report`. See `src-tauri/src/probe.rs`. The second identifier keeps test files out of the app's storage. Set `EDITOR_APP_PROBE_UPDATE` to accept an update without the dialog.
+Builds with the `probe` feature run a script in the page and print what it reports with `probe_report`. See `src-tauri/src/probe.rs`. The second identifier keeps test files out of the app's storage. Set `EDITOR_APP_PROBE_UPDATE` to accept an update without the dialog, and `EDITOR_APP_PROBE_PICK` to the path every file dialog answers with. `HOME` decides where the default workspace goes. `cargo test` in `src-tauri` covers the file access itself.
 
 ```bash
 bun run tauri build --debug --features probe --bundles app \

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- Open files and folders from your computer and save back to them, on a Mac too. Files in an open folder save as you type.
+- Choose a workspace folder the first time you open Editor: the Editor folder in your home folder, or any other. You can open more folders next to it.
+
+### Changed
+
+- Saving a new file asks where to put it, starting in your workspace, instead of keeping it inside the app. Files you already have in the app stay there until you save them.
+- On Windows, Editor no longer asks again for access to your files each time it opens. Open folders from before once more to reconnect them.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

@@ -1,9 +1,11 @@
-// Installs the Windows app on the build machine, opens it and types in it, then
-// closes the window right away and checks that the text is back the next time.
+// Installs the Windows app on the build machine, opens it and accepts the
+// default workspace, saves a file there and types in a new one, then closes the
+// window right away and checks that both are back the next time.
 // Saves a screenshot.
 //
 //   bun scripts/smoke-windows.ts <setup.exe> <screenshot.png>
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { $ } from 'bun'
 
@@ -62,10 +64,15 @@ async function open() {
     })
   }
   async function evaluate(expression: string) {
-    const { result } = await call<{ result: { value?: unknown } }>(
-      'Runtime.evaluate',
-      { expression, returnByValue: true },
-    )
+    const { result, exceptionDetails } = await call<{
+      result: { value?: unknown; description?: string }
+      exceptionDetails?: object
+    }>('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    })
+    if (exceptionDetails) throw new Error(result.description)
     return result.value
   }
   async function close() {
@@ -83,7 +90,28 @@ async function open() {
 }
 
 const text = 'Typed just before closing'
+const workspaceButton = `[...document.querySelectorAll('[role=alertdialog] button')].at(-1)`
 const first = await open()
+await until('the workspace dialog', () =>
+  first.evaluate(`${workspaceButton}?.disabled === false`),
+)
+await first.evaluate(`${workspaceButton}.click()`)
+await until('the workspace', () =>
+  first.evaluate(`!document.querySelector('[role=alertdialog]')`),
+)
+await first.evaluate(`(async () => {
+  const folder = await editorDesktop.createDefaultWorkspace()
+  const file = await folder.getFileHandle('saved.txt', { create: true })
+  for (const text of ['first', 'saved é']) {
+    const stream = await file.createWritable()
+    await stream.write(text)
+    await stream.close()
+  }
+  if ((await (await file.getFile()).text()) !== 'saved é')
+    throw new Error('The file reads back differently')
+})()`)
+const saved = readFileSync(join(homedir(), 'Editor', 'saved.txt'), 'utf8')
+if (saved !== 'saved é') throw new Error(`The file on disk holds ${saved}`)
 await Bun.sleep(2000)
 await first.evaluate(`document.querySelector('.cm-content').focus()`)
 await first.call('Input.insertText', { text })
@@ -95,7 +123,14 @@ await until('the text typed before closing', () =>
     `document.querySelector('.cm-content').textContent.includes('${text}')`,
   ),
 )
+await until('the file in the workspace', () =>
+  second.evaluate(
+    `document.querySelector('aside').textContent.includes('saved.txt')`,
+  ),
+)
+if (await second.evaluate(`!!document.querySelector('[role=alertdialog]')`))
+  throw new Error('The app asked for a workspace again')
 const { data } = await second.call<{ data: string }>('Page.captureScreenshot')
 writeFileSync(screenshot, Buffer.from(data, 'base64'))
 await second.close()
-console.log('The app opens, keeps what was typed and closes')
+console.log('The app opens, keeps files and what was typed, and closes')

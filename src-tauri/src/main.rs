@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod disk;
 #[cfg(target_os = "macos")]
 mod print;
 #[cfg(feature = "probe")]
@@ -30,12 +31,16 @@ type Then = Box<dyn FnOnce(&AppHandle) + Send>;
 #[derive(Default)]
 struct AfterSave(Mutex<Option<Then>>);
 
-/// Saves edits the editor hasn't written yet, then calls `saved`. Edits save
-/// after a pause in typing, or on `pagehide`, which a closing app never sends.
-/// The read waits behind that write, so it ends once the edits are stored.
+/// Saves edits the editor hasn't written yet, then calls `saved`. Those of a
+/// workspace go to their files on disk first. The rest save after a pause in
+/// typing, or on `pagehide`, which a closing app never sends. The read waits
+/// behind that write, so it ends once the edits are stored.
 const SAVE: &str = r#"
-(() => {
+(async () => {
   const saved = () => window.__TAURI_INTERNALS__.invoke('saved')
+  try {
+    await window.editorDesktop.beforeQuit?.()
+  } catch {}
   window.dispatchEvent(new Event('pagehide'))
   const opening = indexedDB.open('xml-editor')
   opening.onerror = saved
@@ -176,6 +181,7 @@ fn open_window(app: &AppHandle) -> tauri::Result<()> {
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title("Editor")
         .initialization_script(include_str!("page.js"))
+        .initialization_script(include_str!("disk.js"))
         // Share links are compressed first, too long after the click for WebKit.
         .enable_clipboard_access()
         .inner_size(1280.0, 820.0)
@@ -235,6 +241,20 @@ fn main() {
         )
         .invoke_handler(tauri::generate_handler![
             saved,
+            disk::disk_pick_files,
+            disk::disk_pick_folder,
+            disk::disk_pick_save,
+            disk::disk_default_workspace,
+            disk::disk_create_default_workspace,
+            disk::disk_granted,
+            disk::disk_list,
+            disk::disk_child,
+            disk::disk_remove,
+            disk::disk_same,
+            disk::disk_resolve,
+            disk::disk_rename,
+            disk::disk_read,
+            disk::disk_write,
             #[cfg(feature = "probe")]
             probe::probe_report,
             #[cfg(feature = "probe")]
@@ -249,6 +269,7 @@ fn main() {
             }
         })
         .setup(|app| {
+            app.manage(disk::Granted::load(app.handle())?);
             open_window(app.handle())?;
             update::check(app.handle(), false);
             Ok(())
